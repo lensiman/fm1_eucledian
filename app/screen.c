@@ -3,6 +3,7 @@
 #include "fm_patch.h"
 #include "version.h"
 #include "fm1_engine_control.h"
+#include "euclid.h"
 #include <string.h>
 enum {
     BACK = 0x0000,
@@ -123,7 +124,7 @@ static void text(unsigned x, unsigned y, const char *s, unsigned scale, uint16_t
 }
 /* Eight tracks stay visible on HOME. SEQ maps the sixteen white keys to one
  * quarter of the 64-step pattern. All drawing and edits run on app_control. */
-enum { OVERVIEW, STEPS, FM_EDIT, FM_ENV, FM_LFO, TONE_EDIT, MIX, BLE, PROJECT, NAME, EFFECTS, SOURCE, ACTIONS, STEP_EDIT, RHYTHM, FM_QUICK, PRESET_BROWSER, ARP_EDIT, STARTUP };
+enum { OVERVIEW, STEPS, FM_EDIT, FM_ENV, FM_LFO, TONE_EDIT, MIX, BLE, PROJECT, NAME, EFFECTS, SOURCE, ACTIONS, STEP_EDIT, RHYTHM, FM_QUICK, PRESET_BROWSER, ARP_EDIT, STARTUP, WHEEL };
 enum { OCT_DOWN, OCT_UP, FX, SCL, ENV, LFO, EDIT, GLO, HOME, SAVE, ARP, SEQ, PLAY, REC };
 #define BUTTON(b) (1U << (b))
 static const uint16_t colors[8] = {0x3c9f, 0x07bf, 0x4eae, 0x06d4, 0xac9f, 0xed18, 0xff06, 0xfba5};
@@ -159,6 +160,8 @@ static uint8_t midi_active[8];
 static unsigned track, cursor, selected_note = 60, drum, writing, page, fm_group, op;
 static unsigned music_page, subpage_return, project_return, rec_before_press, effects_page;
 static unsigned seq_page, arp_page;
+static unsigned wheel_edit;
+static uint8_t wheel_cursor[GROOVE_TRACKS];
 static unsigned boot_active, boot_phase;
 static uint32_t boot_started;
 static const char *const seq_pages[] = {"1/8 BASIC", "2/8 STEP DETAILS", "3/8 RHYTHM/REC", "4/8 LOCKS", "5/8 SYNC / LOOP", "6/8 MIDI TRACK", "7/8 MIDI ROUTING", "8/8 TRACK ROLE"};
@@ -1238,6 +1241,105 @@ static void leds(const struct groove_view *v, unsigned visible)
         if (changed & (1U << key)) fm1_led_set(key, (bits >> key) & 1U);
     button_led_cache = (uint16_t)bits;
 }
+/* sin(0..90 degrees) in 64 steps, Q8. */
+static const uint16_t quarter_sine[65] = {0,6,13,19,25,31,38,44,50,56,62,68,74,80,86,92,98,104,109,115,121,
+    126,132,137,142,147,152,157,162,167,172,177,181,185,190,194,198,202,206,209,213,216,220,223,226,229,231,
+    234,237,239,241,243,245,247,248,250,251,252,253,254,255,255,256,256,256};
+static int sine256(unsigned angle) /* angle 0..255 is one full turn */
+{
+    angle &= 255U;
+    unsigned q = angle & 63U;
+    int value = angle & 64U ? quarter_sine[64 - q] : quarter_sine[q];
+    return angle & 128U ? -value : value;
+}
+static const char *const pitch_names[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+static void wheel_value(unsigned x, unsigned y, const char *label, unsigned now, unsigned next)
+{
+    text(x, y, label, 1, DIM, BACK);
+    number(x, y + 10, next, 2, 2, now != next ? AMBER : TEXT, BACK);
+}
+static __attribute__((noinline)) void wheel_draw(const struct groove_view *v)
+{
+    struct euclid_shape now, next;
+    euclid_shape_get(track, &now, &next);
+    unsigned length = next.length, at = wheel_cursor[track] % length, pads = groove_pad_count(track);
+    unsigned head = euclid_position(track);
+    unsigned note = euclid_note(track, at);
+    if (!paint_rendering) {
+        uint32_t sig = 2166136261U;
+        uint32_t parts[] = {track, groove_source_type(track), now.length, now.hits, now.rotation,
+            next.length, next.hits, next.rotation, at, head, note, euclid_root(), euclid_scale(),
+            wheel_edit, (uint32_t)(notice != NULL)};
+        sig = signature(sig, parts, sizeof parts);
+        if (cache->middle_cache != sig) {
+            cache->middle_cache = sig;
+            paint_fill(0, 32, 240, 152, BACK);
+        } else goto lower;
+    }
+    if (!paint_rendering || paint_top < 184) {
+        text(8, 36, "T", 1, colors[track], BACK);
+        number(14, 36, track + 1, 1, 1, colors[track], BACK);
+        text(8, 46, source_names[groove_source_type(track)], 1, TEXT, BACK);
+        text(170, 36, wheel_edit ? "SHAPE" : "NOTES", 1, wheel_edit ? AMBER : GREEN, BACK);
+        wheel_value(8, 70, "STEPS", now.length, next.length);
+        wheel_value(8, 104, "HITS", now.hits, next.hits);
+        wheel_value(8, 138, "ROTATE", now.rotation, next.rotation);
+        text(188, 70, "KEY", 1, DIM, BACK);
+        text(188, 80, pitch_names[euclid_root()], 2, ACCENT, BACK);
+        text(188, 98, euclid_scale_name(euclid_scale()), 1, ACCENT, BACK);
+        text(188, 138, "STEP", 1, DIM, BACK);
+        number(188, 148, at + 1, 2, 2, TEXT, BACK);
+        unsigned dot = length <= 16 ? 9 : length <= 32 ? 7 : 5;
+        int cx = 116, cy = 114, r = 56;
+        for (unsigned i = 0; i < length; ++i) {
+            unsigned angle = i * 256U / length;
+            int x = cx + sine256(angle) * r / 256, y = cy - sine256(angle + 64U) * r / 256;
+            unsigned hit = euclid_hit(&next, i);
+            uint16_t color = i == head ? GREEN : hit ? colors[track] : PANEL;
+            if (i == at) frame((unsigned)(x - (int)dot / 2 - 2), (unsigned)(y - (int)dot / 2 - 2), dot + 4, dot + 4, TEXT);
+            paint_fill((unsigned)(x - (int)dot / 2), (unsigned)(y - (int)dot / 2), dot, dot, color);
+        }
+        char label[12];
+        if (pads) {
+            const char *name = groove_pad_name(track, note % pads);
+            unsigned n = name ? (unsigned)strlen(name) : 0;
+            if (n > sizeof label - 1) n = sizeof label - 1;
+            memcpy(label, name, n); label[n] = 0;
+        }
+        else note_name(note, label);
+        unsigned w = (unsigned)strlen(label) * (pads ? 6U : 12U);
+        text(116 - w / 2, pads ? 110 : 107, label, pads ? 1 : 2, euclid_hit(&next, at) ? TEXT : DIM, BACK);
+        if (!next.hits) text(95, 126, "NO HITS", 1, DIM, BACK);
+    }
+lower:
+    if (paint_rendering && paint_top + PAINT_ROWS <= 184) return;
+    uint32_t strip = 0x57000000U | wheel_edit;
+    if (cache->seq_cache != strip) {
+        cache->seq_cache = strip;
+        paint_fill(0, 184, 240, 11, BACK);
+        text(8, 186, wheel_edit ? "EUCLID SHAPE  (NEXT LOOP)" : "EUCLID NOTES", 1, ACCENT, BACK);
+        text(174, 186, "EDIT MODE", 1, DIM, BACK);
+    }
+    char value[12];
+    if (wheel_edit) {
+        decimal(value, next.length, 1); knob(0, "STEPS", value, colors[0]);
+        decimal(value, next.hits, 1); knob(1, "HITS", value, colors[1]);
+        decimal(value, next.rotation, 1); knob(2, "ROTATE", value, colors[2]);
+        knob(3, "-", "--", colors[3]);
+    } else {
+        knob(0, "KEY", pitch_names[euclid_root()], colors[0]);
+        knob(1, "SCALE", euclid_scale_name(euclid_scale()), colors[1]);
+        decimal(value, v->volume, 1); knob(2, "LEVEL", value, colors[2]);
+        decimal(value, v->tempo, 1); knob(3, "BPM", value, colors[3]);
+    }
+    const char *hint = notice ? notice : "SEL STEP  ALGO NOTE  SEQ NEXT TRACK";
+    uint32_t hint_sig = signature(0, hint, (unsigned)strlen(hint));
+    if (hint_sig != cache->hint_cache) {
+        cache->hint_cache = hint_sig;
+        paint_fill(6, 231, 228, 7, BACK);
+        text(6, 231, hint, 1, DIM, BACK);
+    }
+}
 static __attribute__((noinline)) void edit_page_draw(unsigned visible)
 {
     if (paint_rendering && paint_top + PAINT_ROWS <= 32) return;
@@ -1384,6 +1486,10 @@ static void draw_page_body(const struct fm1_ble_status *ble)
         return;
     }
     header(v);
+    if (visible == WHEEL) {
+        wheel_draw(v);
+        return;
+    }
     if (visible >= SOURCE) {
         edit_page_draw(visible);
         return;
@@ -1837,6 +1943,30 @@ void groove_screen_tap(uint32_t now)
     notice = bpm < 0 ? "TAP: EXTERNAL MIDI CLOCK" : bpm ? "TAP TEMPO APPLIED" : "TAP AGAIN / HOME+SEQ";
     notice_until = now + 1500U;
 }
+static void wheel_controls(const int16_t *encoders, uint32_t now)
+{
+    struct euclid_shape next;
+    euclid_shape_get(track, NULL, &next);
+    unsigned length = next.length, at = wheel_cursor[track] % length;
+    if (encoders[0]) at = (unsigned)(((int)at + encoders[0] % (int)length + (int)length) % (int)length);
+    wheel_cursor[track] = (uint8_t)at;
+    if (encoders[1]) euclid_note_move(track, at, encoders[1]);
+    if (wheel_edit) {
+        for (unsigned i = 0; i < 3; ++i)
+            if (encoders[2 + i]) euclid_shape_edit(track, i, encoders[2 + i]);
+    } else {
+        if (encoders[2] || encoders[3]) euclid_key_edit(encoders[2], encoders[3]);
+        if (encoders[4]) groove_control_edit(track, 0, encoders[4], 0);
+        if (encoders[5]) {
+            groove_tempo_edit(encoders[5]);
+            if (groove_clock_mode() == GROOVE_CLOCK_MIDI) {
+                notice = "EXTERNAL CLOCK - USE INT FOR BPM";
+                notice_until = now + 2000U;
+            }
+        }
+    }
+    if (encoders[6]) groove_control_edit(track, encoders[6], 0, 0);
+}
 static int apply_controls(const struct fm1_controls *controls, uint32_t now,
                           const struct fm1_ble_status *ble)
 {
@@ -1967,6 +2097,10 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         page = NAME; name_cursor = 0;
         goto controls_done;
     }
+    if (page == WHEEL && (pressed & BUTTON(EDIT)) && !(pressed & ~BUTTON(EDIT))) {
+        wheel_edit ^= 1U; edit_down = 0;
+        goto controls_done;
+    }
     if (pressed & (BUTTON(HOME) | BUTTON(SEQ) | BUTTON(FX) | BUTTON(SCL) |
                    BUTTON(EDIT) | BUTTON(ENV) | BUTTON(LFO))) {
         glo_down = glo_used = 0;
@@ -1977,7 +2111,8 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
                 preset_refresh(); project_result = 0; page = PRESET_BROWSER;
             } else page = OVERVIEW;
         } else if (pressed & BUTTON(SEQ)) {
-            page = STEPS; seq_page = 0; step_follow = 1; cache->shown_page = ~0U;
+            if (page == WHEEL) select_track(track == GROOVE_TRACKS - 1 ? 1 - GROOVE_TRACKS : 1);
+            page = WHEEL; wheel_edit = 0; cache->shown_page = ~0U;
         } else if (pressed & BUTTON(FX)) {
             if (page != EFFECTS) effects_page = 0;
             open_subpage(EFFECTS);
@@ -2050,6 +2185,10 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         for (unsigned i = 0; i < 16; ++i)
             if ((key_down & ~blocked_keys) & (1U << white_keys[i]))
                 groove_mix_toggle(i & 7U, i >= 8);
+        goto controls_done;
+    }
+    if (page == WHEEL) {
+        wheel_controls(controls->encoders, now);
         goto controls_done;
     }
     if (page == OVERVIEW && !glo_down && controls->encoders[6]) {
@@ -2501,6 +2640,7 @@ controls_done:
         struct groove_view view = {0};
         groove_get_view(track, cursor, &view);
         uint8_t command = view.playing ? 0xfc : (writing && groove_sequence_setting(2) && groove_sequence_rewound() ? 0xfa : 0xfb);
+        if (!view.playing && euclid_any()) command = 0xfa; /* Wheels start together at their tops. */
         if (!post(command, 0, 0, 1)) return 0;
     }
     unsigned mode = navigation_mode();
@@ -2565,6 +2705,9 @@ void groove_screen_control(void)
 {
     struct fm1_controls controls;
     fm1_controls_read(&controls);
+    /* Keep every Euclidean wheel written ahead of the playhead, whatever
+     * the panel is doing or whether input handling returns early below. */
+    euclid_poll();
     uint32_t now = fm1_millis(), key_down = controls.keys & ~previous_keys;
     unsigned master_changed = groove_master_update(controls.knob);
     if (master_changed && (!notice || notice == master_notice || (int32_t)(now - notice_until) >= 0)) {
