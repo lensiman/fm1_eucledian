@@ -1594,8 +1594,17 @@ static int preset_load(unsigned start, uint32_t now)
     }
     return 0;
 }
+/* sdk/Build.ps1 requires these SDK Bluetooth entry points in the linked
+ * image. The Bluetooth page that called them was removed to save Flash, so
+ * keep them referenced here; nothing calls them. */
+static void (*volatile ble_central_kept[5])(void);
 void groove_screen_init(void)
 {
+    ble_central_kept[0] = (void (*)(void))fm1_ble_scan;
+    ble_central_kept[1] = (void (*)(void))fm1_ble_connect;
+    ble_central_kept[2] = (void (*)(void))fm1_ble_disconnect;
+    ble_central_kept[3] = (void (*)(void))fm1_ble_get_device;
+    ble_central_kept[4] = (void (*)(void))fm1_bluetooth_get_status;
     track = cursor = drum = writing = page = fm_group = op = 0;
     music_page = subpage_return = project_return = rec_before_press = OVERVIEW;
     rec_down = rec_used = 0;
