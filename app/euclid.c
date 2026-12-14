@@ -2,6 +2,9 @@
 #include "euclid.h"
 #include <string.h>
 
+/* Control-task code: optimise for Flash size, like the other panel units (-Oz). */
+#define SMALL __attribute__((minsize))
+
 enum { UNKNOWN = 255 };
 struct ring {
     uint8_t managed, running, dirty, size, last_play, next_step;
@@ -29,7 +32,7 @@ static const uint16_t scale_masks[EUCLID_SCALES] = {
 static const char *const scale_names[EUCLID_SCALES] = {
     "MAJOR", "MINOR", "DORIAN", "PHRYGIAN", "LYDIAN", "MIXOLYD", "MAJ PENT", "MIN PENT", "HARM MIN"};
 
-static void defaults(void)
+SMALL static void defaults(void)
 {
     if (ready) return;
     ready = 1;
@@ -39,25 +42,25 @@ static void defaults(void)
         memset(rings[t].cell_step, UNKNOWN, sizeof rings[t].cell_step);
     }
 }
-static unsigned in_key(unsigned note)
+SMALL static unsigned in_key(unsigned note)
 {
     return (scale_masks[scale] >> ((note + 12U - root) % 12U)) & 1U;
 }
-static int adjust(int value, int delta, int low, int high)
+SMALL static int adjust(int value, int delta, int low, int high)
 {
     value += delta;
     return value < low ? low : value > high ? high : value;
 }
-static unsigned pad_of(unsigned track, unsigned step, unsigned pads)
+SMALL static unsigned pad_of(unsigned track, unsigned step, unsigned pads)
 {
     return notes[track][step] < pads ? notes[track][step] : 0;
 }
-static void mark_all_dirty(void)
+SMALL static void mark_all_dirty(void)
 {
     for (unsigned t = 0; t < GROOVE_TRACKS; ++t) rings[t].dirty = 1;
 }
 
-unsigned euclid_hit(const struct euclid_shape *s, unsigned step)
+SMALL unsigned euclid_hit(const struct euclid_shape *s, unsigned step)
 {
     if (!s->length || !s->hits || step >= s->length) return 0;
     /* Bresenham spacing: maximally even, first hit on the top. */
@@ -67,7 +70,7 @@ unsigned euclid_hit(const struct euclid_shape *s, unsigned step)
 
 /* ---- Ring writer ------------------------------------------------------ */
 
-static struct groove_step cell_for(unsigned track, unsigned step, unsigned hit)
+SMALL static struct groove_step cell_for(unsigned track, unsigned step, unsigned hit)
 {
     struct groove_step cell = {0};
     unsigned pads = groove_pad_count(track);
@@ -83,7 +86,7 @@ static struct groove_step cell_for(unsigned track, unsigned step, unsigned hit)
     return cell;
 }
 /* Write the next `count` wheel steps from absolute grid step `written`. */
-static void write_ahead(unsigned track, unsigned count)
+SMALL static void write_ahead(unsigned track, unsigned count)
 {
     struct ring *r = &rings[track];
     struct groove_step cells[EUCLID_MAX_STEPS];
@@ -104,7 +107,7 @@ static void write_ahead(unsigned track, unsigned count)
     if (n) groove_sequence_replace(track, first, cells, n);
 }
 /* Stopped: playback restarts at grid cell 0 with every wheel at its top. */
-static void prepare(unsigned track, unsigned size)
+SMALL static void prepare(unsigned track, unsigned size)
 {
     struct ring *r = &rings[track];
     r->size = (uint8_t)size;
@@ -116,7 +119,7 @@ static void prepare(unsigned track, unsigned size)
     write_ahead(track, EUCLID_LOOKAHEAD + 1U);
 }
 /* Playing: rewrite notes already queued ahead after a pitch edit. */
-static void refresh_ahead(unsigned track)
+SMALL static void refresh_ahead(unsigned track)
 {
     struct ring *r = &rings[track];
     for (uint32_t k = r->played + 1U; k < r->written; ++k) {
@@ -130,7 +133,7 @@ static void refresh_ahead(unsigned track)
     }
     r->dirty = 0;
 }
-void euclid_poll(void)
+SMALL void euclid_poll(void)
 {
     defaults();
     for (unsigned t = 0; t < GROOVE_TRACKS; ++t) {
@@ -169,13 +172,13 @@ void euclid_poll(void)
         if (ahead < EUCLID_LOOKAHEAD) write_ahead(t, EUCLID_LOOKAHEAD - ahead);
     }
 }
-unsigned euclid_any(void)
+SMALL unsigned euclid_any(void)
 {
     for (unsigned t = 0; t < GROOVE_TRACKS; ++t)
         if (rings[t].managed && (active[t].hits || pending[t].hits)) return 1;
     return 0;
 }
-unsigned euclid_position(unsigned track)
+SMALL unsigned euclid_position(unsigned track)
 {
     if (track >= GROOVE_TRACKS || !rings[track].managed || !rings[track].running || !rings[track].size) return UNKNOWN;
     return rings[track].cell_step[rings[track].last_play % rings[track].size];
@@ -183,14 +186,14 @@ unsigned euclid_position(unsigned track)
 
 /* ---- Editing ---------------------------------------------------------- */
 
-void euclid_shape_get(unsigned track, struct euclid_shape *a, struct euclid_shape *n)
+SMALL void euclid_shape_get(unsigned track, struct euclid_shape *a, struct euclid_shape *n)
 {
     defaults();
     if (track >= GROOVE_TRACKS) return;
     if (a) *a = active[track];
     if (n) *n = pending[track];
 }
-void euclid_shape_edit(unsigned track, unsigned parameter, int delta)
+SMALL void euclid_shape_edit(unsigned track, unsigned parameter, int delta)
 {
     defaults();
     if (track >= GROOVE_TRACKS || !delta) return;
@@ -207,14 +210,14 @@ void euclid_shape_edit(unsigned track, unsigned parameter, int delta)
     pending[track] = s;
     if (!rings[track].running) { active[track] = s; rings[track].dirty = 1; }
 }
-unsigned euclid_note(unsigned track, unsigned step)
+SMALL unsigned euclid_note(unsigned track, unsigned step)
 {
     defaults();
     if (track >= GROOVE_TRACKS || step >= EUCLID_MAX_STEPS) return 0;
     unsigned pads = groove_pad_count(track);
     return pads ? pad_of(track, step, pads) : notes[track][step];
 }
-void euclid_note_move(unsigned track, unsigned step, int degrees)
+SMALL void euclid_note_move(unsigned track, unsigned step, int degrees)
 {
     defaults();
     if (track >= GROOVE_TRACKS || step >= EUCLID_MAX_STEPS || !degrees) return;
@@ -233,10 +236,10 @@ void euclid_note_move(unsigned track, unsigned step, int degrees)
     }
     rings[track].dirty = 1;
 }
-unsigned euclid_root(void) { return root; }
-unsigned euclid_scale(void) { return scale; }
+SMALL unsigned euclid_root(void) { return root; }
+SMALL unsigned euclid_scale(void) { return scale; }
 const char *euclid_scale_name(unsigned s) { return s < EUCLID_SCALES ? scale_names[s] : ""; }
-void euclid_key_edit(int root_delta, int scale_delta)
+SMALL void euclid_key_edit(int root_delta, int scale_delta)
 {
     defaults();
     if (!root_delta && !scale_delta) return;
