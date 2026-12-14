@@ -13,6 +13,8 @@ struct ring {
 };
 static struct euclid_shape active[GROOVE_TRACKS], pending[GROOVE_TRACKS];
 static uint8_t notes[GROOVE_TRACKS][EUCLID_MAX_STEPS];
+static uint8_t gates[GROOVE_TRACKS], patterns[GROOVE_TRACKS];
+static uint8_t anchors[GROOVE_TRACKS]; /* pattern start note; 0 = take step 1's note */
 static struct ring rings[GROOVE_TRACKS];
 static unsigned root, scale = 1, ready;
 static uint32_t coin = 0x9e3779b9U;
@@ -38,6 +40,7 @@ SMALL static void defaults(void)
     ready = 1;
     for (unsigned t = 0; t < GROOVE_TRACKS; ++t) {
         active[t].length = pending[t].length = 16;
+        gates[t] = EUCLID_GATE_DEFAULT;
         memset(notes[t], 60, sizeof notes[t]);
         memset(rings[t].cell_step, UNKNOWN, sizeof rings[t].cell_step);
     }
@@ -54,6 +57,11 @@ SMALL static int adjust(int value, int delta, int low, int high)
 SMALL static unsigned pad_of(unsigned track, unsigned step, unsigned pads)
 {
     return notes[track][step] < pads ? notes[track][step] : 0;
+}
+SMALL static unsigned roll(void)
+{
+    coin ^= coin << 13; coin ^= coin >> 17; coin ^= coin << 5;
+    return coin;
 }
 SMALL static void mark_all_dirty(void)
 {
@@ -79,9 +87,12 @@ SMALL static struct groove_step cell_for(unsigned track, unsigned step, unsigned
         cell.velocity = 100;
         cell.drums = hit ? (uint16_t)(1U << pad_of(track, step, pads)) : 0;
     } else {
-        /* Melodic cells: velocity 0 is a rest; drums 0 = single note, 50% gate. */
+        /* Melodic cells: velocity 0 is a rest; drums bits 5..8 gate, bit 12 tie
+         * (a tied note sounds through rests until the next hit). */
+        unsigned gate = gates[track];
         cell.note = notes[track][step];
         cell.velocity = hit ? 100 : 0;
+        cell.drums = (uint16_t)(gate == EUCLID_TIE ? 15U << 5 | 1U << 12 : gate << 5);
     }
     return cell;
 }
@@ -256,12 +267,86 @@ SMALL void euclid_key_edit(int root_delta, int scale_delta)
             unsigned up_ok = in_key((unsigned)up), down_ok = in_key((unsigned)down);
             int pick;
             if (up_ok && down_ok && up - note == note - down) {
-                coin ^= coin << 13; coin ^= coin >> 17; coin ^= coin << 5;
-                pick = coin & 1U ? up : down; /* Exactly between: flip a coin. */
+                pick = roll() & 1U ? up : down; /* Exactly between: flip a coin. */
             } else if (up_ok && (!down_ok || up - note < note - down)) pick = up;
             else pick = down;
             notes[t][s] = (uint8_t)pick;
         }
     }
     mark_all_dirty();
+}
+
+/* ---- Gate, patterns, octave, reset ------------------------------------ */
+
+SMALL unsigned euclid_gate(unsigned track)
+{
+    defaults();
+    return track < GROOVE_TRACKS ? gates[track] : EUCLID_GATE_DEFAULT;
+}
+SMALL void euclid_gate_edit(unsigned track, int delta)
+{
+    defaults();
+    if (track >= GROOVE_TRACKS || !delta) return;
+    gates[track] = (uint8_t)adjust(gates[track], delta, 1, EUCLID_TIE);
+    rings[track].dirty = 1;
+}
+SMALL unsigned euclid_pattern(unsigned track) { return track < GROOVE_TRACKS ? patterns[track] : 0; }
+const char *euclid_pattern_name(unsigned p)
+{
+    static const char *const names[EUCLID_PATTERNS] = {"--", "UP", "DOWN", "UP-DOWN", "RANDOM"};
+    return p < EUCLID_PATTERNS ? names[p] : "";
+}
+SMALL void euclid_pattern_edit(unsigned track, int delta)
+{
+    defaults();
+    if (track >= GROOVE_TRACKS || !delta) return;
+    unsigned p = (unsigned)adjust(patterns[track], delta, EUCLID_PATTERN_UP, EUCLID_PATTERN_RANDOM);
+    patterns[track] = (uint8_t)p;
+    unsigned pads = groove_pad_count(track), count = 0;
+    uint8_t degree[16];
+    int base = 0;
+    if (pads) {
+        for (unsigned k = 0; k < pads && k < 16; ++k) degree[count++] = (uint8_t)k;
+    } else {
+        /* Anchor once, so repeated patterns don't climb on their own output. */
+        if (!anchors[track]) anchors[track] = notes[track][0] ? notes[track][0] : 60;
+        int first = anchors[track];
+        base = first - (int)((unsigned)(first + 12 - (int)root) % 12U);
+        if (base < 0) base += 12;
+        if (base > 115) base -= 12;
+        for (unsigned k = 0; k <= 12; ++k)
+            if (k == 12 || in_key((unsigned)base + k)) degree[count++] = (uint8_t)k;
+    }
+    for (unsigned i = 0; i < EUCLID_MAX_STEPS; ++i) {
+        unsigned k, span = 2U * (count - 1U);
+        if (p == EUCLID_PATTERN_UP) k = i % count;
+        else if (p == EUCLID_PATTERN_DOWN) k = count - 1U - i % count;
+        else if (p == EUCLID_PATTERN_UPDOWN) { k = span ? i % span : 0; if (k >= count) k = span - k; }
+        else k = roll() % count;
+        notes[track][i] = (uint8_t)(base + degree[k]);
+    }
+    rings[track].dirty = 1;
+}
+SMALL unsigned euclid_octave(unsigned track, int delta)
+{
+    defaults();
+    if (track >= GROOVE_TRACKS || groove_pad_count(track)) return 0;
+    for (unsigned i = 0; i < EUCLID_MAX_STEPS; ++i) {
+        int note = notes[track][i] + 12 * delta;
+        if (note < 0 || note > 127) return 0;
+    }
+    for (unsigned i = 0; i < EUCLID_MAX_STEPS; ++i) notes[track][i] = (uint8_t)(notes[track][i] + 12 * delta);
+    if (anchors[track]) anchors[track] = (uint8_t)adjust(anchors[track], 12 * delta, 1, 127);
+    rings[track].dirty = 1;
+    return 1;
+}
+SMALL void euclid_reset(void)
+{
+    memset(active, 0, sizeof active);
+    memset(pending, 0, sizeof pending);
+    memset(patterns, 0, sizeof patterns);
+    memset(anchors, 0, sizeof anchors);
+    memset(rings, 0, sizeof rings);
+    ready = 0;
+    defaults();
 }

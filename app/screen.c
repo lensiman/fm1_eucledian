@@ -146,7 +146,8 @@ static const struct fm_page {
     {"LFO", {"WAVE", "SPEED", "PMD", "AMD"}, {142, 137, 139, 140}, 0},
     {"LFO MOD", {"DELAY", "P SENS", "LFO SYNC", "OSC SYNC"}, {138, 143, 141, 136}, 0}};
 static const char *const source_names[] = {"DX7 FM", "BASS 303", "DRUM 808", "PSG", "PLUCK", "SAMPLER"};
-static const char *const actions[] = {"SEQ SETTINGS", "UNDO / REDO", "COPY TIMBRE", "PASTE TIMBRE", "STOP ALL / REWIND"};
+static const char *const actions[] = {"SEQ SETTINGS", "UNDO / REDO", "COPY TIMBRE", "PASTE TIMBRE",
+    "NEW - CLEAR ALL SEQUENCES", "STOP ALL / REWIND"};
 enum { ACTION_COUNT = sizeof actions / sizeof actions[0] };
 static unsigned source_preview, action, action_confirm, tone_clip_ready;
 static struct groove_preset tone_clip;
@@ -155,7 +156,8 @@ static uint8_t midi_active[8];
 static unsigned track, cursor, selected_note = 60, drum, writing, page, fm_group, op;
 static unsigned music_page, subpage_return, project_return, rec_before_press, effects_page;
 static unsigned seq_page, arp_page;
-static unsigned wheel_edit;
+static unsigned wheel_edit, wheel_edit_held, wheel_edit_used; /* EDIT: 0 rhythm, 1 notes */
+static unsigned wheel_seq_held; /* SEQ on the wheel switches track on release, so SEQ+EDIT stays a menu */
 static uint8_t wheel_cursor[GROOVE_TRACKS];
 static unsigned boot_active, boot_phase;
 static uint32_t boot_started;
@@ -1063,7 +1065,7 @@ static __attribute__((noinline)) void wheel_draw(const struct groove_view *v)
         text(8, 36, "T", 1, colors[track], BACK);
         number(14, 36, track + 1, 1, 1, colors[track], BACK);
         text(8, 46, source_names[groove_source_type(track)], 1, TEXT, BACK);
-        text(170, 36, wheel_edit ? "SHAPE" : "NOTES", 1, wheel_edit ? AMBER : GREEN, BACK);
+        text(170, 36, wheel_edit ? "NOTES" : "RHYTHM", 1, wheel_edit ? AMBER : GREEN, BACK);
         wheel_value(8, 70, "STEPS", now.length, next.length);
         wheel_value(8, 104, "HITS", now.hits, next.hits);
         wheel_value(8, 138, "ROTATE", now.rotation, next.rotation);
@@ -1100,20 +1102,24 @@ lower:
     if (cache->seq_cache != strip) {
         cache->seq_cache = strip;
         paint_fill(0, 184, 240, 11, BACK);
-        text(8, 186, wheel_edit ? "EUCLID SHAPE  (NEXT LOOP)" : "EUCLID NOTES", 1, ACCENT, BACK);
+        text(8, 186, wheel_edit ? "NOTES  EDIT+OCT = OCTAVE" : "RHYTHM  SHAPE AT NEXT TOP", 1, ACCENT, BACK);
         text(174, 186, "EDIT MODE", 1, DIM, BACK);
     }
     char value[12];
-    if (wheel_edit) {
+    if (!wheel_edit) {
+        unsigned gate = euclid_gate(track);
         decimal(value, next.length, 1); knob(0, "STEPS", value, colors[0]);
         decimal(value, next.hits, 1); knob(1, "HITS", value, colors[1]);
         decimal(value, next.rotation, 1); knob(2, "ROTATE", value, colors[2]);
-        knob(3, "-", "--", colors[3]);
+        if (pads) strcpy(value, "--");
+        else if (gate == EUCLID_TIE) strcpy(value, "TIE");
+        else { decimal(value, gate == 15 ? 100 : (int)(gate * 100U / 16U), 1); strcat(value, "%"); }
+        knob(3, "GATE", value, colors[3]);
     } else {
         knob(0, "KEY", pitch_names[euclid_root()], colors[0]);
         knob(1, "SCALE", euclid_scale_name(euclid_scale()), colors[1]);
-        decimal(value, v->volume, 1); knob(2, "LEVEL", value, colors[2]);
-        decimal(value, v->tempo, 1); knob(3, "BPM", value, colors[3]);
+        knob(2, "PATTERN", euclid_pattern_name(euclid_pattern(track)), colors[2]);
+        decimal(value, v->volume, 1); knob(3, "LEVEL", value, colors[3]);
     }
     const char *hint = notice ? notice : "SEL STEP  ALGO NOTE  SEQ NEXT TRACK";
     uint32_t hint_sig = signature(0, hint, (unsigned)strlen(hint));
@@ -1156,7 +1162,7 @@ static __attribute__((noinline)) void edit_page_draw(unsigned visible)
         text(8, 196, source_result ? "NOT ENOUGH MEMORY - RETRY" : "UNDO IN HOLD SEQ MENU", 1, source_result ? AMBER : DIM, BACK);
         text(8, 231, "ALGO / K2 CHOOSE  SAVE APPLY", 1, DIM, BACK);
     } else if (visible == ACTIONS) {
-        text(8, 38, action_confirm ? "REPLACE THIS TRACK'S TIMBRE?" : "MENU", 1, action_confirm ? AMBER : DIM, BACK);
+        text(8, 38, !action_confirm ? "MENU" : action == 4 ? "CLEAR EVERY TRACK'S SEQUENCE?" : "REPLACE THIS TRACK'S TIMBRE?", 1, action_confirm ? AMBER : DIM, BACK);
         for (unsigned at = 0; at < ACTION_COUNT; ++at) {
             unsigned y = 57 + at * 19;
             uint16_t bg = at == action ? PANEL : BACK;
@@ -1687,7 +1693,7 @@ void groove_screen_tap(uint32_t now)
     notice = bpm < 0 ? "TAP: EXTERNAL MIDI CLOCK" : bpm ? "TAP TEMPO APPLIED" : "TAP AGAIN / HOME+SEQ";
     notice_until = now + 1500U;
 }
-static void wheel_controls(const int16_t *encoders, uint32_t now)
+static void wheel_controls(const int16_t *encoders)
 {
     struct euclid_shape next;
     euclid_shape_get(track, NULL, &next);
@@ -1695,19 +1701,14 @@ static void wheel_controls(const int16_t *encoders, uint32_t now)
     if (encoders[0]) at = (unsigned)(((int)at + encoders[0] % (int)length + (int)length) % (int)length);
     wheel_cursor[track] = (uint8_t)at;
     if (encoders[1]) euclid_note_move(track, at, encoders[1]);
-    if (wheel_edit) {
+    if (!wheel_edit) { /* rhythm: STEPS HITS ROTATE GATE */
         for (unsigned i = 0; i < 3; ++i)
             if (encoders[2 + i]) euclid_shape_edit(track, i, encoders[2 + i]);
-    } else {
+        if (encoders[5]) euclid_gate_edit(track, encoders[5]);
+    } else {           /* notes: KEY SCALE PATTERN LEVEL */
         if (encoders[2] || encoders[3]) euclid_key_edit(encoders[2], encoders[3]);
-        if (encoders[4]) groove_control_edit(track, 0, encoders[4], 0);
-        if (encoders[5]) {
-            groove_tempo_edit(encoders[5]);
-            if (groove_clock_mode() == GROOVE_CLOCK_MIDI) {
-                notice = "EXTERNAL CLOCK - USE INT FOR BPM";
-                notice_until = now + 2000U;
-            }
-        }
+        if (encoders[4]) euclid_pattern_edit(track, encoders[4] > 0 ? 1 : -1);
+        if (encoders[5]) groove_control_edit(track, 0, encoders[5], 0);
     }
     if (encoders[6]) groove_control_edit(track, encoders[6], 0, 0);
 }
@@ -1791,7 +1792,7 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
     if ((pressed & BUTTON(SEQ)) && ((controls->buttons & BUTTON(HOME)) ||
         (page == EFFECTS && effects_page == 2 && controls->buttons == BUTTON(SEQ)))) {
         groove_screen_tap(now);
-        seq_down = edit_down = 0;
+        seq_down = edit_down = wheel_seq_held = 0;
         if (controls->buttons & BUTTON(HOME)) page = music_page;
         goto controls_done;
     }
@@ -1823,8 +1824,29 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         blocked_keys |= controls->keys;
         if (tapped) page = page == MIX ? music_page : MIX;
     }
+    /* Wheel: tap EDIT to swap rhythm/notes knobs; hold EDIT + OCT-/+ to move
+     * the whole wheel by an octave (then the release does not swap). */
+    if (page == WHEEL && wheel_seq_held && !(controls->buttons & BUTTON(SEQ))) {
+        wheel_seq_held = 0;
+        select_track(track == GROOVE_TRACKS - 1 ? 1 - GROOVE_TRACKS : 1);
+        cache->shown_page = ~0U;
+    }
+    if (page == WHEEL && wheel_edit_held) {
+        if (!(controls->buttons & BUTTON(EDIT))) {
+            wheel_edit_held = 0;
+            if (!wheel_edit_used) wheel_edit ^= 1U;
+        } else if (pressed & (BUTTON(OCT_UP) | BUTTON(OCT_DOWN))) {
+            int d = !!(pressed & BUTTON(OCT_UP)) - !!(pressed & BUTTON(OCT_DOWN));
+            wheel_edit_used = 1;
+            if (d) {
+                notice = !euclid_octave(track, d) ? "OCTAVE OUT OF RANGE" : d > 0 ? "WHEEL OCTAVE UP" : "WHEEL OCTAVE DOWN";
+                notice_until = now + 1500U;
+            }
+            goto controls_done;
+        }
+    }
     if (page == WHEEL && (pressed & BUTTON(EDIT)) && !(pressed & ~BUTTON(EDIT))) {
-        wheel_edit ^= 1U; edit_down = 0;
+        wheel_edit_held = 1; wheel_edit_used = edit_down = 0;
         goto controls_done;
     }
     if (pressed & (BUTTON(HOME) | BUTTON(SEQ) | BUTTON(FX) | BUTTON(SCL) |
@@ -1836,8 +1858,8 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
                 preset_refresh(); project_result = 0; page = PRESET_BROWSER;
             } else page = OVERVIEW;
         } else if (pressed & BUTTON(SEQ)) {
-            if (page == WHEEL) select_track(track == GROOVE_TRACKS - 1 ? 1 - GROOVE_TRACKS : 1);
-            page = WHEEL; wheel_edit = 0; cache->shown_page = ~0U;
+            if (page == WHEEL) wheel_seq_held = 1;
+            else { page = WHEEL; wheel_edit = 0; cache->shown_page = ~0U; }
         } else if (pressed & BUTTON(FX)) {
             if (page != EFFECTS) effects_page = 0;
             open_subpage(EFFECTS);
@@ -1912,7 +1934,7 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         goto controls_done;
     }
     if (page == WHEEL) {
-        wheel_controls(controls->encoders, now);
+        wheel_controls(controls->encoders);
         goto controls_done;
     }
     if (page == OVERVIEW && !glo_down && controls->encoders[6]) {
@@ -1971,13 +1993,20 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         }
         if (pressed & BUTTON(SAVE)) {
             int r = 0;
-            if (action == 3 && !action_confirm) { action_confirm = 1; goto controls_done; }
+            if ((action == 3 || action == 4) && !action_confirm) { action_confirm = 1; goto controls_done; }
             action_confirm = 0;
             if (action == 0) { page = STEPS; seq_page = 2; cache->shown_page = ~0U; }
             else if (action == 1) r = groove_edit_undo();
             else if (action == 2) { r = groove_timbre_export(track, (uint8_t *)&tone_clip, sizeof tone_clip); tone_clip_ready = !r; if (!r) action = 3; }
             else if (action == 3) r = tone_clip_ready ? groove_timbre_import(track, (uint8_t *)&tone_clip, sizeof tone_clip) : -1;
-            else {
+            else if (action == 4) { /* NEW: stop, empty every grid and wheel; sounds stay. */
+                static const struct groove_step empty[GROOVE_STEPS];
+                if (!post(0xfc, 0, 0, 1)) return 0;
+                for (unsigned t = 0; t < GROOVE_TRACKS; ++t) groove_sequence_replace(t, 0, empty, GROOVE_STEPS);
+                euclid_reset();
+                memset(wheel_cursor, 0, sizeof wheel_cursor);
+                writing = wheel_edit = 0; page = WHEEL;
+            } else {
                 if (!post(0xff, 0, 0, 1)) return 0;
                 memset(key_note, 0xff, sizeof key_note); project_keys = 0; writing = 0; page = OVERVIEW;
             }
@@ -2235,7 +2264,7 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
     }
 controls_done:
     if (page != old_page) {
-        glo_down = glo_used = action_confirm = project_reload = 0;
+        glo_down = glo_used = action_confirm = project_reload = wheel_edit_held = wheel_seq_held = 0;
         if (!(pressed & BUTTON(EDIT))) edit_down = 0;
         if (page != STEPS) seq_down = 0;
     }
