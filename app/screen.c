@@ -493,6 +493,32 @@ static __attribute__((noinline)) void header(const struct groove_view *v)
              : groove_arp_enabled(track) ? "ARP" : "LIVE", 1, writing ? BACK : TEXT, color);
     }
 }
+static const char *const chip_names[] = {"PSG YM", "PSG AY", "PSG NOIS", "PSG MIX"};
+/* Name of a track's current voice, at most `width` characters (DX7 names are 10). */
+static void voice_name(unsigned t, const struct groove_view *v, char *out, unsigned width)
+{
+    uint8_t patch[156];
+    const char *name = !v->ready ? "ERROR"
+        : v->type == GROOVE_DX7    ? NULL
+        : v->type == GROOVE_303    ? (v->program ? "303 SQR" : "303 SAW")
+        : v->type == GROOVE_PSG    ? chip_names[v->program & 3U]
+        : v->type == GROOVE_PLUCK  ? "PLUCK"
+        : v->type == GROOVE_SAMPLE ? "SAMPLER" : "808 KIT";
+    unsigned n = 0;
+    if (!name) {
+        if (!groove_fm_copy(t, patch, NULL)) {
+            n = width < 10 ? width : 10;
+            memcpy(out, patch + 145, n);
+            while (n && out[n - 1] == ' ') --n;
+        }
+    } else {
+        n = (unsigned)strlen(name);
+        if (n > width) n = width;
+        memcpy(out, name, n);
+    }
+    out[n] = 0;
+}
+static uint32_t voice_until; /* wheel page: show the voice name after PRESETS */
 static __attribute__((noinline)) void overview(const struct groove_view v[8])
 {
     if (paint_rendering && (paint_top >= 190 || paint_top + PAINT_ROWS <= 32)) return;
@@ -510,7 +536,6 @@ static __attribute__((noinline)) void overview(const struct groove_view v[8])
         text(190, 35, step_follow ? "-" : "/", 1, DIM, BACK);
         number(196, 35, step_follow ? first + 16 : v[track].sequence_length, 2, 1, TEXT, BACK);
     }
-    static const char *const chip_names[] = {"PSG YM", "PSG AY", "PSG NOIS", "PSG MIX"};
     for (unsigned t = 0; t < 8; ++t) {
         unsigned y = 48 + 18 * t;
         if (paint_rendering && (y >= paint_top + PAINT_ROWS || y + 16 <= paint_top)) continue;
@@ -526,17 +551,9 @@ static __attribute__((noinline)) void overview(const struct groove_view v[8])
             paint_fill(6, y, 18, 16, bg);
             number(12, y + 5, t + 1, 1, 1, t == track ? BACK : colors[t], bg);
             paint_fill(7, y + 12, 3, 3, midi_active[t] ? GREEN : bg);
-            char fm_name[8]={0}; uint8_t patch[156];
-            if (v[t].type==GROOVE_DX7 && !groove_fm_copy(t,patch,NULL)) memcpy(fm_name,patch+145,7);
-            text(29, y + 1,
-                 !v[t].ready                  ? "ERROR"
-                 : v[t].type == GROOVE_DX7    ? fm_name
-                 : v[t].type == GROOVE_303    ? (v[t].program ? "303 SQR" : "303 SAW")
-                 : v[t].type == GROOVE_PSG    ? chip_names[v[t].program & 3U]
-                 : v[t].type == GROOVE_PLUCK  ? "PLUCK"
-                 : v[t].type == GROOVE_SAMPLE ? "SAMPLER"
-                                              : "808 KIT",
-                 1, colors[t], BACK);
+            char name[11];
+            voice_name(t, &v[t], name, 7);
+            text(29, y + 1, name, 1, colors[t], BACK);
             text(29, y + 9,
                  groove_track_role(t) == GROOVE_TRACK_OFF ? "OFF"
                  : groove_track_role(t) == GROOVE_TRACK_PLAY ? (v[t].muted ? "P MUT" : v[t].solo ? "P SOLO" : "PLAY")
@@ -1054,7 +1071,7 @@ static __attribute__((noinline)) void wheel_draw(const struct groove_view *v)
         uint32_t sig = 2166136261U;
         uint32_t parts[] = {track, groove_source_type(track), now.length, now.hits, now.rotation,
             next.length, next.hits, next.rotation, at, head, note, euclid_root(), euclid_scale(),
-            wheel_edit, (uint32_t)(notice != NULL)};
+            wheel_edit, (uint32_t)(notice != NULL), v->program, (uint32_t)((int32_t)(voice_until - frame_time) > 0)};
         sig = signature(sig, parts, sizeof parts);
         if (cache->middle_cache != sig) {
             cache->middle_cache = sig;
@@ -1064,7 +1081,9 @@ static __attribute__((noinline)) void wheel_draw(const struct groove_view *v)
     if (!paint_rendering || paint_top < 184) {
         text(8, 36, "T", 1, colors[track], BACK);
         number(14, 36, track + 1, 1, 1, colors[track], BACK);
-        text(8, 46, source_names[groove_source_type(track)], 1, TEXT, BACK);
+        char voice[11];
+        voice_name(track, v, voice, 10);
+        text(8, 46, voice, 1, TEXT, BACK);
         text(170, 36, wheel_edit ? "NOTES" : "RHYTHM", 1, wheel_edit ? AMBER : GREEN, BACK);
         wheel_value(8, 70, "STEPS", now.length, next.length);
         wheel_value(8, 104, "HITS", now.hits, next.hits);
@@ -1095,6 +1114,14 @@ static __attribute__((noinline)) void wheel_draw(const struct groove_view *v)
         unsigned w = (unsigned)strlen(label) * (pads ? 6U : 12U);
         text(116 - w / 2, pads ? 110 : 107, label, pads ? 1 : 2, euclid_hit(&next, at) ? TEXT : DIM, BACK);
         if (!next.hits) text(95, 126, "NO HITS", 1, DIM, BACK);
+        if ((int32_t)(voice_until - frame_time) > 0) { /* PRESETS overlay */
+            paint_fill(30, 86, 180, 52, PANEL);
+            frame(30, 86, 180, 52, colors[track]);
+            text(38, 92, source_names[groove_source_type(track)], 1, DIM, PANEL);
+            number(180, 92, v->program + 1, 3, 1, DIM, PANEL);
+            unsigned w = (unsigned)strlen(voice) * 12U;
+            text(120 - w / 2, 110, voice, 2, colors[track], PANEL);
+        }
     }
 lower:
     if (paint_rendering && paint_top + PAINT_ROWS <= 184) return;
@@ -1710,7 +1737,7 @@ static void wheel_controls(const int16_t *encoders)
         if (encoders[4]) euclid_pattern_edit(track, encoders[4] > 0 ? 1 : -1);
         if (encoders[5]) groove_control_edit(track, 0, encoders[5], 0);
     }
-    if (encoders[6]) groove_control_edit(track, encoders[6], 0, 0);
+    if (encoders[6]) { groove_control_edit(track, encoders[6], 0, 0); voice_until = fm1_millis() + 1500U; }
 }
 static int apply_controls(const struct fm1_controls *controls, uint32_t now,
                           const struct fm1_ble_status *ble)
